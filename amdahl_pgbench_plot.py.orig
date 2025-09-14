@@ -1,0 +1,158 @@
+"""
+Note: ce script combinait les modes single et sharded via un flag USE_SHARDED.
+Il reste fonctionnel, mais il est désormais recommandé d’utiliser:
+ - amdahl_pgbench_single.py (mode compteur unique)
+ - amdahl_pgbench_sharded.py (mode sharded)
+"""
+
+import subprocess
+import matplotlib.pyplot as plt
+import re
+import time
+try:
+    import psycopg2
+except Exception as _e:
+    raise SystemExit("Missing dependency: psycopg2-binary. Please install with: pip install psycopg2-binary")
+
+# Paramètres à adapter
+DB_NAME = "amdahl"  # Remplace par le nom de ta base
+
+# Mode: compteur unique ou sharded
+USE_SHARDED = True
+SHARDS = 16           # nombre de shards lorsque USE_SHARDED=True
+SLEEP_MS = 10         # durée de la section critique (ms) côté pgbench sharded
+# SLEEP_OUTSIDE_MS peut être utilisé si souhaité (phase parallèle)
+SLEEP_OUTSIDE_MS = None  # ex: 50 pour 50 ms, sinon None
+
+# Script pgbench selon le mode
+SCRIPT_FILE = "pgbench_update_sharded.sql" if USE_SHARDED else "pgbench_update.sql"
+
+CLIENTS_LIST = [1, 25, 50, 100]
+
+TOTAL_TRANSACTIONS = 100  # Nombre total de transactions à répartir
+
+
+
+results = []
+
+for clients in CLIENTS_LIST:
+    tx_per_client = max(1, TOTAL_TRANSACTIONS // clients)
+    print(f"Test avec {clients} clients, {tx_per_client} transactions chacun...")
+    cmd = [
+        "pgbench",
+        "-d", DB_NAME,
+        "-c", str(clients),
+        "-j", str(clients),
+        "-t", str(tx_per_client),
+        "-f", SCRIPT_FILE
+    ]
+    if USE_SHARDED:
+        cmd += ["-D", f"shards={SHARDS}", "-D", f"sleep_ms={SLEEP_MS}"]
+        if SLEEP_OUTSIDE_MS is not None:
+            cmd += ["-D", f"sleep_outside_ms={SLEEP_OUTSIDE_MS}"]
+    print("Commande pgbench :", " ".join(cmd))
+    cmd = [
+        "pgbench",
+        "-d", DB_NAME,
+        "-c", str(clients),
+        "-j", str(clients),
+        "-t", str(tx_per_client),
+        "-f", SCRIPT_FILE
+    ]
+    if USE_SHARDED:
+        cmd += ["-D", f"shards={SHARDS}", "-D", f"sleep_ms={SLEEP_MS}"]
+        if SLEEP_OUTSIDE_MS is not None:
+            cmd += ["-D", f"sleep_outside_ms={SLEEP_OUTSIDE_MS}"]
+    # Lecture compteur AVANT
+    def read_counter():
+        try:
+            conn = psycopg2.connect(dbname=DB_NAME)
+            with conn.cursor() as cur:
+                if USE_SHARDED:
+                    cur.execute("SELECT COALESCE(SUM(value),0) FROM counter_shards;")
+                else:
+                    cur.execute("SELECT value FROM counter WHERE id = 1;")
+                v = cur.fetchone()[0]
+            conn.close()
+            return int(v)
+        except Exception as e:
+            print(f"Erreur lecture compteur: {e}")
+            return None
+
+    before_counter = read_counter()
+
+    start = time.perf_counter()
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    end = time.perf_counter()
+    measured_time = end - start
+    output = proc.stdout + proc.stderr
+    # Extraction du débit (tps)
+    match_tps = re.search(r"including connections establishing: ([\d\.]+) tps", output)
+    if not match_tps:
+        match_tps = re.search(r"tps = ([\d\.]+)", output)
+    tps = float(match_tps.group(1)) if match_tps else 0
+    # Extraction du nombre de transactions réellement traitées (formats avec ou sans "/total")
+    match_done = re.search(r"number of transactions actually processed:\s*(\d+)(?:/\d+)?", output)
+    processed = int(match_done.group(1)) if match_done else (tx_per_client * clients)
+    # Extraction du temps total (pgbench)
+    match_time = re.search(r"including connections establishing: [\d\.]+ tps.*?\((\d+\.\d+) sec\)", output, re.DOTALL)
+    if not match_time:
+        match_time = re.search(r"tps = [\d\.]+ \(including connections establishing\)\s*\((\d+\.\d+) sec\)", output, re.DOTALL)
+
+    # Si le temps total n'est pas trouvé, on le calcule
+    if match_time:
+        total_time = float(match_time.group(1))
+    elif tps > 0:
+        total_time = (tx_per_client * clients) / tps
+    else:
+        total_time = measured_time
+
+    # Lecture compteur APRES et delta
+    after_counter = read_counter()
+    if before_counter is not None and after_counter is not None:
+        delta = after_counter - before_counter
+    else:
+        delta = None
+
+    print(
+        f"Clients: {clients}, TPS: {tps}, Processed: {processed}, "
+        f"Total time: {total_time:.2f} s (measured: {measured_time:.2f} s)"
+    )
+    print(f"Compteur avant: {before_counter}, après: {after_counter}, delta: {delta}")
+    # Stocker résultats
+    results.append((clients, tps, processed, total_time, measured_time, before_counter, after_counter, delta))
+
+
+
+# Affichage des résultats
+clients, tps, processed, total_time, measured_time_list, before_vals, after_vals, deltas = zip(*results)
+plt.figure(figsize=(10,9))
+plt.subplot(3,1,1)
+plt.plot(clients, total_time, marker='o', color='orange', label='Total time (s) (pgbench)')
+plt.plot(clients, measured_time_list, marker='x', color='red', label='Measured wall time (s)')
+plt.xlabel("Number of clients")
+plt.ylabel("Time (s)")
+plt.title("Amdahl's Law: Total Time vs Clients")
+plt.grid(True)
+plt.legend()
+
+plt.subplot(3,1,2)
+plt.plot(clients, processed, marker='s', color='steelblue', label='Processed transactions')
+plt.xlabel("Number of clients")
+plt.ylabel("Transactions")
+plt.title("Amdahl's Law: Processed vs Clients")
+plt.grid(True)
+plt.legend()
+
+plt.tight_layout()
+plt.subplot(3,1,3)
+plt.plot(clients, tps, marker='o', color='green', label='TPS')
+plt.xlabel("Number of clients")
+plt.ylabel("TPS")
+plt.title("Amdahl's Law: TPS vs Clients")
+plt.grid(True)
+plt.legend()
+
+plt.tight_layout()
+plt.savefig("amdahl_time_processed_tps.png")
+#plt.show()
